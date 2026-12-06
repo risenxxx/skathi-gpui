@@ -128,6 +128,9 @@ pub struct Scene {
     vn_underlays_submitted: Cell<bool>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    /// vue-native fork: the brightest a colour inserted now may be, sRGB-encoded with 1.0 for SDR
+    /// white ([`crate::Window::vn_with_light_limit`]); `None` keeps colours as painted.
+    pub(crate) vn_light_limit: Option<f32>,
 }
 
 /// vue-native fork: what a captured group knows of the element it holds.
@@ -1011,7 +1014,13 @@ impl Scene {
                         .backgrounds
                         .iter()
                         .map(|background| VnTextBackground {
-                            background: *background,
+                            background: {
+                                let mut background = *background;
+                                if let Some(limit) = self.vn_light_limit {
+                                    background.vn_clip_light(limit);
+                                }
+                                background
+                            },
                             bounds: Bounds::new(
                                 point(ScaledPixels(text.bounds[0]), ScaledPixels(text.bounds[1])),
                                 crate::size(
@@ -1312,6 +1321,9 @@ impl Scene {
         mut animation: SpriteAnimation,
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
+        if let Some(limit) = self.vn_light_limit {
+            sprite.color = sprite.color.vn_clip_light(limit);
+        }
         animation.base_color = sprite.color;
         if self.try_insert_primitive(sprite.into()) {
             self.animations.push(animation);
@@ -1478,10 +1490,13 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
+        }
+        if let Some(limit) = self.vn_light_limit {
+            primitive.vn_clip_light(limit);
         }
 
         let kind = primitive.kind();
@@ -1834,6 +1849,26 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    /// vue-native fork: [`Hsla::vn_clip_light`] on every colour the primitive paints with.
+    fn vn_clip_light(&mut self, limit: f32) {
+        match self {
+            Primitive::Shadow(shadow) => shadow.color = shadow.color.vn_clip_light(limit),
+            Primitive::Quad(quad) => {
+                quad.background.vn_clip_light(limit);
+                quad.border_color = quad.border_color.vn_clip_light(limit);
+            }
+            Primitive::BackdropBlurRect(rect) => rect.tint = rect.tint.vn_clip_light(limit),
+            Primitive::Path(path) => path.paint.color.vn_clip_light(limit),
+            Primitive::Underline(underline) => {
+                underline.color = underline.color.vn_clip_light(limit)
+            }
+            Primitive::MonochromeSprite(sprite) => sprite.color = sprite.color.vn_clip_light(limit),
+            Primitive::SubpixelSprite(sprite) => sprite.color = sprite.color.vn_clip_light(limit),
+            Primitive::PolychromeSprite(sprite) => sprite.tint = sprite.tint.vn_clip_light(limit),
+            Primitive::EffectQuad(..) | Primitive::Surface(_) | Primitive::NativeView(_) => {}
+        }
+    }
+
     pub(crate) fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
