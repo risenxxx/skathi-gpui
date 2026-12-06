@@ -215,6 +215,15 @@ impl From<Hsla> for Rgba {
             _ => (cm, m, xm),
         };
 
+        // vue-native fork: a colour above SDR white keeps its channels above 1.
+        if color.vn_above_white() {
+            return Rgba {
+                r: r.max(0.),
+                g: g.max(0.),
+                b: b.max(0.),
+                a: color.a,
+            };
+        }
         Rgba {
             r: r.clamp(0., 1.),
             g: g.clamp(0., 1.),
@@ -529,6 +538,33 @@ impl Hsla {
         self.into()
     }
 
+    /// vue-native fork: whether a channel is brighter than SDR white. Only `From<Rgba>` of such a
+    /// colour gives `l` past 1 or `s` outside 0..=1 (beyond the rounding of an SDR colour's `s`).
+    #[inline]
+    pub fn vn_above_white(&self) -> bool {
+        self.l > 1.0 || self.s > 1.001 || self.s < -0.001
+    }
+
+    /// vue-native fork: each channel clipped at `limit`, sRGB-encoded with 1.0 for SDR white. A
+    /// colour within SDR comes back as it was, bit for bit.
+    #[inline]
+    pub fn vn_clip_light(self, limit: f32) -> Hsla {
+        if !self.vn_above_white() {
+            return self;
+        }
+        let rgba = Rgba::from(self);
+        let limit = limit.max(0.);
+        if rgba.r.max(rgba.g).max(rgba.b) <= limit {
+            return self;
+        }
+        Hsla::from(Rgba {
+            r: rgba.r.min(limit),
+            g: rgba.g.min(limit),
+            b: rgba.b.min(limit),
+            a: rgba.a,
+        })
+    }
+
     /// The color red
     pub const fn red() -> Self {
         red()
@@ -687,6 +723,28 @@ impl From<Rgba> for Hsla {
         let min = r.min(g.min(b));
         let delta = max - min;
 
+        // vue-native fork: a channel above SDR white. The formulas hold past 1 with the general
+        // `s = delta / (1 - |2l - 1|)`, negative once `l` > 1, which `From<Hsla>` inverts. At
+        // `l` = 1 with a hue there is no such `s`, so `l` moves by 2e-4: that much error in the
+        // encoded channels. A scene colour that is not HSL would need neither.
+        if max > 1.0 {
+            let mut l = (max + min) / 2.0;
+            if delta > 0.0 && (1.0 - (2.0 * l - 1.0).abs()).abs() < 1e-4 {
+                l -= 2e-4;
+            }
+            let s = if delta == 0.0 {
+                0.0
+            } else {
+                delta / (1.0 - (2.0 * l - 1.0).abs())
+            };
+            return Hsla {
+                h: hue(r, g, b, max, delta),
+                s,
+                l,
+                a: color.a,
+            };
+        }
+
         let l = (max + min) / 2.0;
         let s = if l == 0.0 || l == 1.0 {
             0.0
@@ -696,22 +754,34 @@ impl From<Rgba> for Hsla {
             delta / (2.0 - 2.0 * l)
         };
 
-        let h = if delta == 0.0 {
-            0.0
-        } else if max == r {
-            ((g - b) / delta).rem_euclid(6.0) / 6.0
-        } else if max == g {
-            ((b - r) / delta + 2.0) / 6.0
-        } else {
-            ((r - g) / delta + 4.0) / 6.0
-        };
-
         Hsla {
-            h,
+            h: hue(r, g, b, max, delta),
             s,
             l,
             a: color.a,
         }
+    }
+}
+
+/// vue-native fork: light in units of SDR white, sRGB-encoded as the scene holds colours: the sRGB
+/// curve, extended past 1 (2.0 is 1.353).
+pub fn vn_srgb_encode(light: f32) -> f32 {
+    if light <= 0.003_130_8 {
+        12.92 * light
+    } else {
+        1.055 * light.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn hue(r: f32, g: f32, b: f32, max: f32, delta: f32) -> f32 {
+    if delta == 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / delta).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        ((b - r) / delta + 2.0) / 6.0
+    } else {
+        ((r - g) / delta + 4.0) / 6.0
     }
 }
 
@@ -1096,6 +1166,14 @@ impl LinearColorStop {
 }
 
 impl Background {
+    /// vue-native fork: [`Hsla::vn_clip_light`] on every colour of this paint.
+    pub fn vn_clip_light(&mut self, limit: f32) {
+        self.solid = self.solid.vn_clip_light(limit);
+        for stop in &mut self.colors {
+            stop.color = stop.color.vn_clip_light(limit);
+        }
+    }
+
     /// Returns the solid color if this is a solid background, None otherwise.
     pub fn as_solid(&self) -> Option<Hsla> {
         if self.tag == BackgroundTag::Solid {
@@ -1414,5 +1492,47 @@ mod tests {
         };
         assert!((color.opacity(0.5).a - 0.4).abs() < 1e-6);
         assert_eq!(color.opacity(2.0).a, 0.8);
+    }
+
+    #[test]
+    fn colours_above_sdr_white_survive_hsla_and_clip_per_channel() {
+        let rgb = |r, g, b| Rgba { r, g, b, a: 0.7 };
+        let near = |c: Rgba, [r, g, b]: [f32; 3], tolerance: f32| {
+            (c.r - r).abs() < tolerance
+                && (c.g - g).abs() < tolerance
+                && (c.b - b).abs() < tolerance
+        };
+        for [r, g, b] in [
+            [1.353, 1.353, 1.353],
+            [1.5, 0.5, 0.5],
+            [1.2, 0.0, 0.0],
+            [1.05, 1.0, 1.0],
+            [1.7, 1.3, 0.6],
+            [0.2, 1.4, 2.0],
+            [3.0, 2.9, 2.8],
+        ] {
+            let hsla = Hsla::from(rgb(r, g, b));
+            assert!(hsla.vn_above_white(), "{hsla:?}");
+            let back = Rgba::from(hsla);
+            // 2e-4 where `l` lands on 1 with a hue ([1.5, 0.5, 0.5]); float rounding elsewhere.
+            assert!(near(back, [r, g, b], 3e-4), "{back:?} from {:?}", [r, g, b]);
+            assert_eq!(back.a, 0.7);
+        }
+        for [r, g, b] in [[1.0, 1.0, 1.0], [1.0, 0.3, 0.3], [0.5, 0.25, 0.1], [0.0; 3]] {
+            let hsla = Hsla::from(rgb(r, g, b));
+            assert!(!hsla.vn_above_white(), "{hsla:?}");
+            assert_eq!(hsla.vn_clip_light(1.0), hsla);
+        }
+        let clipped = Rgba::from(Hsla::from(rgb(2.0, 1.0, 0.5)).vn_clip_light(1.5));
+        // `l` lands on 1 here: the 2e-4 of the round trip.
+        let (r, g, b) = (clipped.r, clipped.g, clipped.b);
+        assert!(near(clipped, [1.5, 1.0, 0.5], 3e-4), "{:?}", [r, g, b]);
+        // Clipped at white it is the SDR colour, as the 8-bit target would have stored it.
+        let white = Hsla::from(rgb(2.0, 1.2, 0.5)).vn_clip_light(1.0);
+        assert!(!white.vn_above_white(), "{white:?}");
+        assert!(near(Rgba::from(white), [1.0, 1.0, 0.5], 1e-5), "{white:?}");
+        let mut background: Background = Hsla::from(rgb(3.0, 3.0, 3.0)).into();
+        background.vn_clip_light(2.0);
+        assert!(near(Rgba::from(background.solid), [2.0; 3], 1e-5));
     }
 }
