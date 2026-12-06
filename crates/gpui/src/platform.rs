@@ -1798,6 +1798,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_hdr_output(&self, _output: Option<HdrOutput>) -> bool {
         false
     }
+    /// vue-native fork: [`crate::Window::vn_set_live_headroom`]. Not needed on macOS, where the
+    /// window server shows an EDR layer up to the screen's current headroom and no further.
+    fn vn_set_live_headroom(&self, _headroom: Option<f32>) {}
 
     // Linux specific methods
     fn inner_window_bounds(&self) -> WindowBounds {

@@ -17,7 +17,9 @@ const HDR_OUTPUT_SHADER: &str = include_str!("../hdr_output.wgsl");
 struct HdrParams {
     sdr_white: f32,
     premultiplied: u32,
-    pad: [u32; 2],
+    /// The display's current headroom, sRGB-encoded; half float's largest value without one.
+    light_limit: f32,
+    pad: u32,
 }
 
 /// The scene blends into a half-float target in sRGB-encoded space, as on an
@@ -163,7 +165,10 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&HdrParams {
                 sdr_white: state.output.sdr_white,
                 premultiplied: premultiplied as u32,
-                pad: [0; 2],
+                light_limit: self
+                    .live_headroom
+                    .map_or(65504.0, |headroom| gpui::vn_srgb_encode(headroom.max(1.0))),
+                pad: 0,
             }),
         );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {

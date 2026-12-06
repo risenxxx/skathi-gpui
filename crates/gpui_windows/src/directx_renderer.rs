@@ -89,6 +89,9 @@ pub(crate) struct DirectXRenderer {
     /// vue-native fork: the output `Window::set_hdr_output` asked for, applied
     /// at the next render.
     hdr_wanted: Option<HdrOutput>,
+    /// vue-native fork: `Window::vn_set_live_headroom`, which the HDR output pass bounds the
+    /// scene by.
+    live_headroom: Option<f32>,
     hdr_pipeline: Option<HdrPipeline>,
 }
 
@@ -112,7 +115,14 @@ struct HdrResources {
 #[repr(C)]
 struct HdrParams {
     sdr_white: f32,
-    _pad: [f32; 3],
+    light_limit: f32,
+    _pad: [f32; 2],
+}
+
+/// vue-native fork: `Window::vn_set_live_headroom` as the HDR output pass takes it, sRGB-encoded;
+/// without one, half float's largest value.
+pub(crate) fn hdr_light_limit(live_headroom: Option<f32>) -> f32 {
+    live_headroom.map_or(65504.0, |headroom| gpui::vn_srgb_encode(headroom.max(1.0)))
 }
 
 /// vue-native fork: one `[SkHistory]` texture, RGBA 16-bit float.
@@ -376,6 +386,7 @@ impl DirectXRenderer {
             vn_effects: VnEffectFrame::default(),
             vn_snapshots: HashMap::default(),
             hdr_wanted: None,
+            live_headroom: None,
             hdr_pipeline: None,
         };
         log::debug!(
@@ -398,6 +409,11 @@ impl DirectXRenderer {
             .is_some_and(|resources| resources.swap_chain.cast::<IDXGISwapChain3>().is_ok());
         self.hdr_wanted = output.filter(|_| supported);
         supported
+    }
+
+    /// vue-native fork: `Window::vn_set_live_headroom`, applied at the next render.
+    pub(crate) fn vn_set_live_headroom(&mut self, headroom: Option<f32>) {
+        self.live_headroom = headroom;
     }
 
     /// vue-native fork: puts the swap chain in the format and colour space
@@ -474,7 +490,8 @@ impl DirectXRenderer {
             pipeline.params.as_ref().context("HDR params missing")?,
             &[HdrParams {
                 sdr_white: hdr.sdr_white,
-                _pad: [0.0; 3],
+                light_limit: hdr_light_limit(self.live_headroom),
+                _pad: [0.0; 2],
             }],
         )?;
         unsafe {

@@ -11,7 +11,7 @@ use super::{
         ROOT_TEXTURES, TABLE_TEXTURES,
     },
 };
-use crate::directx_renderer::{FontInfo, shader_resources::ShaderModule};
+use crate::directx_renderer::{FontInfo, hdr_light_limit, shader_resources::ShaderModule};
 use anyhow::{Context, Result, ensure};
 use gpui::*;
 use std::{
@@ -613,6 +613,8 @@ struct Renderer {
     /// asked for, applied at the next draw.
     hdr: Option<HdrOutput>,
     hdr_wanted: Option<HdrOutput>,
+    /// vue-native: `Window::vn_set_live_headroom`, which the HDR output pass bounds the scene by.
+    live_headroom: Option<f32>,
     /// vue-native: an HDR window's scene, before it is linearised into the swap chain.
     hdr_scene: Option<Arc<Target>>,
     vn_commit: VnCommit,
@@ -768,6 +770,7 @@ impl Renderer {
             format: FORMAT,
             hdr: None,
             hdr_wanted: None,
+            live_headroom: None,
             hdr_scene: None,
             vn_commit: VnCommit::default(),
         })
@@ -799,6 +802,10 @@ impl Renderer {
     pub(crate) fn set_hdr_output(&mut self, output: Option<HdrOutput>) -> bool {
         self.hdr_wanted = output;
         true
+    }
+    /// vue-native: `Window::vn_set_live_headroom`, applied at the next draw.
+    pub(crate) fn vn_set_live_headroom(&mut self, headroom: Option<f32>) {
+        self.live_headroom = headroom;
     }
     /// vue-native: puts the swap chain in the format and colour space
     /// `hdr_wanted` asks for. A failed switch to HDR stays standard.
@@ -899,6 +906,7 @@ impl Renderer {
         replacement.skip_draws = true;
         replacement.present_no_wait = self.present_no_wait;
         replacement.hdr_wanted = self.hdr_wanted;
+        replacement.live_headroom = self.live_headroom;
         *self = replacement;
         Ok(())
     }
@@ -1205,12 +1213,13 @@ impl Renderer {
                     )?);
                 }
                 let scene_target = self.hdr_scene.clone().context("HDR scene target missing")?;
-                Some((target.clone(), scene_target, pipeline, hdr.sdr_white))
+                let light_limit = hdr_light_limit(self.live_headroom);
+                Some((target.clone(), scene_target, pipeline, hdr.sdr_white, light_limit))
             }
             _ => None,
         };
         let target = match &output {
-            Some((_, scene_target, _, _)) => scene_target.clone(),
+            Some((_, scene_target, ..)) => scene_target.clone(),
             None => target,
         };
         let backdrop_levels = if needs_backdrop {
@@ -1416,8 +1425,8 @@ impl Renderer {
             }
             encoding.group(0, 0)?;
             let target = match &output {
-                Some((output, scene_target, pipeline, sdr_white)) => {
-                    encoding.hdr_output(output, scene_target, pipeline, *sdr_white)?;
+                Some((output, scene_target, pipeline, sdr_white, light_limit)) => {
+                    encoding.hdr_output(output, scene_target, pipeline, *sdr_white, *light_limit)?;
                     output
                 }
                 None => &target,
@@ -2166,19 +2175,28 @@ struct Encoding<'a> {
 }
 impl Encoding<'_> {
     /// vue-native: linearises an HDR window's `scene` into `output`, its swap
-    /// chain's buffer; `sdr_white` reaches the shader as the batch constant.
+    /// chain's buffer; `sdr_white` and `light_limit` reach the shader as the
+    /// batch constants.
     fn hdr_output(
         &mut self,
         output: &Arc<Target>,
         scene: &Arc<Target>,
         pipeline: &ID3D12PipelineState,
         sdr_white: f32,
+        light_limit: f32,
     ) -> Result<()> {
         scene.to(self.list, SHADER_READ, self.changes);
         retain(&self.retained, scene.clone());
         self.target = output.clone();
         self.clip = full_rect(self.width, self.height);
         self.bind_target(output)?;
+        self.bind_root();
+        let batch = [sdr_white.to_bits(), light_limit.to_bits(), 0, 0];
+        unsafe {
+            self.list
+                .SetGraphicsRoot32BitConstants(ROOT_BATCH, 4, batch.as_ptr().cast(), 0);
+        }
+        self.bound.batch_start = Some(sdr_white.to_bits());
         let dummy = self.data.dummy;
         self.draw_pipeline_textures(
             pipeline,
@@ -3186,6 +3204,7 @@ pub(crate) struct DirectXRenderer {
     height: u32,
     present_no_wait: bool,
     hdr_wanted: Option<HdrOutput>,
+    live_headroom: Option<f32>,
 }
 
 impl DirectXRenderer {
@@ -3204,6 +3223,7 @@ impl DirectXRenderer {
             height: 1,
             present_no_wait: false,
             hdr_wanted: None,
+            live_headroom: None,
         })
     }
 
@@ -3218,6 +3238,7 @@ impl DirectXRenderer {
             height: 1,
             present_no_wait: false,
             hdr_wanted: None,
+            live_headroom: None,
         })
     }
 
@@ -3244,6 +3265,13 @@ impl DirectXRenderer {
         self.live
             .as_mut()
             .is_none_or(|live| live.set_hdr_output(output))
+    }
+
+    pub(crate) fn vn_set_live_headroom(&mut self, headroom: Option<f32>) {
+        self.live_headroom = headroom;
+        if let Some(live) = self.live.as_mut() {
+            live.vn_set_live_headroom(headroom);
+        }
     }
 
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -3275,6 +3303,7 @@ impl DirectXRenderer {
         }
         (self.width, self.height) = (live.width, live.height);
         self.hdr_wanted = live.hdr_wanted;
+        self.live_headroom = live.live_headroom;
         drop(live);
         self.atlas.release_device();
     }
@@ -3296,6 +3325,7 @@ impl DirectXRenderer {
         live.skip_draws = true;
         live.present_no_wait = self.present_no_wait;
         live.hdr_wanted = self.hdr_wanted;
+        live.live_headroom = self.live_headroom;
         self.live = Some(live);
         Ok(())
     }
@@ -3676,6 +3706,7 @@ mod tests {
             format: FORMAT,
             hdr: None,
             hdr_wanted: None,
+            live_headroom: None,
             hdr_scene: None,
             vn_commit: VnCommit::default(),
         })

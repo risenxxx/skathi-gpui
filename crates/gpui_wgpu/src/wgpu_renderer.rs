@@ -277,6 +277,8 @@ struct WgpuRendererCore {
     target_format: wgpu::TextureFormat,
     sdr_format: wgpu::TextureFormat,
     hdr: Option<Box<hdr::HdrState>>,
+    /// vue-native fork: [`WgpuRenderer::vn_set_live_headroom`].
+    live_headroom: Option<f32>,
     max_texture_size: u32,
 }
 
@@ -324,6 +326,7 @@ pub struct WgpuRenderer {
     /// The surface takes half float in extended linear sRGB.
     hdr_capable: bool,
     hdr: Option<HdrOutput>,
+    live_headroom: Option<f32>,
 }
 
 impl WgpuRenderer {
@@ -589,7 +592,17 @@ impl WgpuRenderer {
             sdr_format: surface_format,
             hdr_capable,
             hdr: None,
+            live_headroom: None,
         })
+    }
+
+    /// vue-native fork: while the output is HDR, no channel is shown brighter than `headroom`, in
+    /// units of SDR white: the display's current headroom. `None` for no bound.
+    pub fn vn_set_live_headroom(&mut self, headroom: Option<f32>) {
+        self.live_headroom = headroom;
+        if let Some(core) = self.core_mut() {
+            core.live_headroom = headroom;
+        }
     }
 
     /// Outputs half float in extended linear sRGB while `output` is set, when
@@ -1378,6 +1391,7 @@ impl WgpuRendererCore {
             target_format,
             sdr_format: target_format,
             hdr: None,
+            live_headroom: None,
             max_texture_size,
         };
         core.warm_backdrop();
@@ -2303,6 +2317,7 @@ impl WgpuRenderer {
 
         let is_bgr = self.is_bgr;
         let hdr = self.hdr;
+        let live_headroom = self.live_headroom;
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
@@ -2314,6 +2329,7 @@ impl WgpuRenderer {
         )?;
         self.set_subpixel_layout(is_bgr);
         self.set_hdr_output(hdr);
+        self.vn_set_live_headroom(live_headroom);
 
         log::info!("GPU recovery complete");
         Ok(())
@@ -3035,6 +3051,14 @@ mod tests {
     #[test]
     fn vn_layer_shader_is_valid_wgsl() {
         validate_wgsl(VN_LAYER_SHADERS, naga::valid::Capabilities::empty());
+    }
+
+    #[test]
+    fn hdr_output_shader_is_valid_wgsl() {
+        validate_wgsl(
+            include_str!("hdr_output.wgsl"),
+            naga::valid::Capabilities::empty(),
+        );
     }
 
     fn validate_wgsl(source: &str, capabilities: naga::valid::Capabilities) {
